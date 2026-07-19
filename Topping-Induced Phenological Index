@@ -1,0 +1,1683 @@
+// 棉花打顶指数 
+// ────────────────────────────────────────────────────────────────────────
+// §1  配置参数
+// ────────────────────────────────────────────────────────────────────────
+var regionConfig = {
+    'aksu':    {bounds:[79.5,40.3,83.5,42.0], cotton:'aksu_cotton_4000',    noncotton:'aksu_noncotton_4000'},
+    'kashi':   {bounds:[76.2,38.3,79.3,40.4], cotton:'kashi_cotton_3000',   noncotton:'kashi_noncotton_3000'},
+    'changji': {bounds:[83.8,44.0,87.8,45.4], cotton:'changji_cotton_4000', noncotton:'changji_noncotton_4000'}
+};
+
+var currentRegion = 'aksu';
+var year = 2020;
+
+var cottonRef = {
+    2019: ee.Image('projects/wangyiyao/assets/2019_Xinjiang'),
+    2020: ee.Image('projects/wangyiyao/assets/2020_Xinjiang'),
+    2021: ee.Image('projects/wangyiyao/assets/2021_Xinjiang')
+};
+
+var COMP_PERIOD   = 10;
+var OUT_SCALE     = 30;
+var ANA_SCALE     = 100;
+var TILE_SCALE    = 8;
+var SG_HW         = 2;
+var USE_POSTPROC  = true;
+var YEARS_WITH_REF = [2019, 2020, 2021];
+
+// Assets 根路径 (与 cottonRef 同一 project)
+var ASSET_ROOT = 'projects/wangyiyao/assets/';
+
+// "Use EVI / Use NDRE" 复选框占位 —— 在 §12 UI 中实例化。
+// 下面这些函数只由用户点击触发, 调用时复选框已创建, 故用安全访问器:
+var cbEVI = null, cbNDRE = null;
+function useEVI()  { return cbEVI  ? cbEVI.getValue()  : true; }
+function useNDRE() { return cbNDRE ? cbNDRE.getValue() : true; }
+
+// ── 物候窗口 (DOY) ─────────────────────────────────────────────────────
+var WAVE_MIN = 145; var WAVE_MAX = 275;
+
+// T1: 平台起点 (argmax NDVI 窗口)
+var T1_MIN = 163;
+var T1_MAX = 210;
+var T1_DEF = 188;
+
+// T2: 平台终点 (T1之后的最大下降点)
+var T2_MIN = 205;
+var T2_MAX = 272;
+var T2_DEF = 232;
+var T2_OFFSET_MIN = 20;
+var T2_OFFSET_MAX = 65;
+
+// 固定时间窗 (Fixed Windows)
+var FW_A_MIN = 163; var FW_A_MAX = 195;  // 棉花峰值期
+var FW_B_MIN = 200; var FW_B_MAX = 230;  // 打顶后平台
+var FW_C_MIN = 235; var FW_C_MAX = 265;  // 晚期/采收前
+var FW_D_MIN = 145; var FW_D_MAX = 163;  // 苗期
+
+// 平台期变异系数计算窗口
+var PLAT_CV_MIN = 185; var PLAT_CV_MAX = 245;
+
+// NDVI最低有效阈值
+var PEAK_NDVI_MIN = 0.55;
+var WAVE_RATIO    = 0.72;
+
+// ────────────────────────────────────────────────────────────────────────
+// §2 
+// ────────────────────────────────────────────────────────────────────────
+var worldCover = ee.ImageCollection('ESA/WorldCover/v100').first().select('Map');
+var srtm = ee.Image('USGS/SRTMGL1_003').select('elevation');
+
+var studyArea, cropMask, cottonFC, otherFC, trainFC, testFC;
+
+function rebuildRegion() {
+    var cfg = regionConfig[currentRegion];
+    studyArea = ee.Geometry.Rectangle(cfg.bounds);
+    cropMask  = worldCover.clip(studyArea).eq(40)
+                  .and(srtm.lt(1300).clip(studyArea))
+                  .rename('mask');
+    var cp = ee.FeatureCollection('projects/wangyiyao/assets/'+cfg.cotton).filterBounds(studyArea);
+    var op = ee.FeatureCollection('projects/wangyiyao/assets/'+cfg.noncotton).filterBounds(studyArea);
+    cottonFC = cp.map(function(f){return f.set('class',1);});
+    otherFC  = op.map(function(f){return f.set('class',0);});
+    var all  = cottonFC.merge(otherFC).randomColumn('r42',42);
+    trainFC  = all.filter(ee.Filter.lt('r42',0.7));
+    testFC   = all.filter(ee.Filter.gte('r42',0.7));
+}
+rebuildRegion();
+
+// ────────────────────────────────────────────────────────────────────────
+// §3  Sentinel-2 云掩膜 + NDVI
+// ────────────────────────────────────────────────────────────────────────
+function maskS2(img) {
+    var qa  = img.select('QA60');
+    var qm  = qa.bitwiseAnd(1<<10).eq(0).and(qa.bitwiseAnd(1<<11).eq(0));
+    var scl = img.select('SCL');
+    var sm  = scl.neq(3).and(scl.neq(8)).and(scl.neq(9)).and(scl.neq(10)).and(scl.neq(11));
+    return img.updateMask(qm.and(sm)).divide(10000).copyProperties(img,['system:time_start']);
+}
+
+function calcIndices(img) {
+    var nir  = img.select('B8');     // 833 nm
+    var red  = img.select('B4');     // 665 nm
+    var blue = img.select('B2');     // 492 nm
+    var re1  = img.select('B5');     // 704 nm (Red Edge 1)
+    // NDVI
+    var ndvi = nir.subtract(red).divide(nir.add(red).add(1e-6)).float().rename('NDVI');
+    // EVI = 2.5·(NIR-Red) / (NIR + 6·Red - 7.5·Blue + 1)  (反射率 0–1, L=1)
+    var evi = nir.subtract(red).multiply(2.5)
+        .divide(nir.add(red.multiply(6)).subtract(blue.multiply(7.5)).add(1).add(1e-6))
+        .clamp(-1, 1).float().rename('EVI');   // clamp 防止分母异常导致爆值
+    // NDRE = (NIR - RedEdge1) / (NIR + RedEdge1)
+    var ndre = nir.subtract(re1).divide(nir.add(re1).add(1e-6)).float().rename('NDRE');
+    return img.addBands([ndvi, evi, ndre])
+        .set('DOY', ee.Date(img.get('system:time_start')).getRelative('day','year'));
+}
+
+// ────────────────────────────────────────────────────────────────────────
+// §4  Savitzky-Golay 平滑
+// ────────────────────────────────────────────────────────────────────────
+function smoothSG(coll, band, hw) {
+    var lut = {
+        1:[1/3,1/3,1/3],
+        2:[-3/35,12/35,17/35,12/35,-3/35],
+        3:[-2/21,3/21,6/21,7/21,6/21,3/21,-2/21],
+        4:[-21/231,14/231,39/231,54/231,59/231,54/231,39/231,14/231,-21/231]
+    };
+    hw = Math.min(Math.max(hw,1),4);
+    var coefs = ee.List(lut[hw]);
+    var ws = lut[hw].length;
+    var L  = coll.toList(coll.size());
+    var n  = coll.size();
+    return ee.ImageCollection.fromImages(
+        ee.List.sequence(0,n.subtract(1)).map(function(idx){
+            idx = ee.Number(idx);
+            var ci = ee.Image(L.get(idx));
+            var parts = ee.List.sequence(0,ws-1).map(function(j){
+                j = ee.Number(j);
+                var si = idx.subtract(hw).add(j).max(0).min(n.subtract(1));
+                return ee.Image(L.get(si)).select(band)
+                    .multiply(ee.Number(coefs.get(j))).float();
+            });
+            var v = ee.ImageCollection.fromImages(parts).sum().float().rename(band);
+            return v.unmask(ci.select(band))
+                .copyProperties(ci,['system:time_start','DOY','pid']);
+        })
+    );
+}
+
+// ────────────────────────────────────────────────────────────────────────
+// §5  T1/T2 平台期检测 (v2 改进版, v2.1 保留)
+// ────────────────────────────────────────────────────────────────────────
+function detectPlateauT1T2(smoothColl, band, doyList, mask) {
+    var L = smoothColl.toList(smoothColl.size());
+    var N = smoothColl.size();
+
+    function mkStack(imgs) {
+        var s = ee.ImageCollection.fromImages(imgs).toBands();
+        return s.rename(s.bandNames().map(function(n){
+            return ee.String(n).split('_').get(-1);
+        }));
+    }
+
+    var ndviStack = mkStack(
+        ee.List.sequence(0,N.subtract(1)).map(function(i){
+            i = ee.Number(i);
+            return ee.Image(L.get(i)).select(band).float()
+                .rename(ee.String('b').cat(i.int().format()));
+        })
+    ).updateMask(mask);
+
+    var doyStack = mkStack(
+        ee.List.sequence(0,N.subtract(1)).map(function(i){
+            i = ee.Number(i);
+            return ee.Image.constant(ee.Number(doyList.get(i))).float()
+                .rename(ee.String('b').cat(i.int().format()));
+        })
+    );
+
+    // ── A: 全季波峰 ──
+    var inWave   = doyStack.gte(WAVE_MIN).and(doyStack.lte(WAVE_MAX));
+    var wavePeak = ndviStack.updateMask(inWave).reduce(ee.Reducer.max()).rename('peak');
+    var wThresh  = wavePeak.multiply(WAVE_RATIO);
+
+    // ── B: T1 = argmax(NDVI) in [T1_MIN, T1_MAX] ──
+    var t1Coll = ee.ImageCollection.fromImages(
+        ee.List.sequence(0,N.subtract(1)).map(function(i){
+            i = ee.Number(i);
+            var b   = ee.String('b').cat(i.int().format());
+            var doy = doyStack.select(b);
+            var ndv = ndviStack.select(b);
+            var inT1  = doy.gte(T1_MIN).and(doy.lte(T1_MAX));
+            var hiNDV = ndv.gte(wThresh);
+            return doy.rename('doy')
+                .addBands(ndv.rename('q'))
+                .updateMask(inT1.and(hiNDV).and(mask));
+        })
+    );
+    var T1_raw = t1Coll.qualityMosaic('q').select('doy').rename('T1_DOY');
+
+    // 一阶导
+    var Nd = N.subtract(1);
+    var diffStack = mkStack(
+        ee.List.sequence(0,Nd.subtract(1)).map(function(i){
+            i = ee.Number(i);
+            var bC = ee.String('b').cat(i.int().format());
+            var bN = ee.String('b').cat(i.add(1).int().format());
+            return ndviStack.select(bN).subtract(ndviStack.select(bC)).float()
+                .rename(ee.String('d').cat(i.int().format()));
+        })
+    );
+    var diffDoyStack = mkStack(
+        ee.List.sequence(0,Nd.subtract(1)).map(function(i){
+            i = ee.Number(i);
+            var mid = ee.Number(doyList.get(i))
+                        .add(ee.Number(doyList.get(i.add(1)))).multiply(0.5);
+            return ee.Image.constant(mid).float()
+                .rename(ee.String('d').cat(i.int().format()));
+        })
+    );
+    var ndviAtDiff = mkStack(
+        ee.List.sequence(0,Nd.subtract(1)).map(function(i){
+            i = ee.Number(i);
+            var bC = ee.String('b').cat(i.int().format());
+            var bN = ee.String('b').cat(i.add(1).int().format());
+            return ndviStack.select(bC).add(ndviStack.select(bN)).multiply(0.5).float()
+                .rename(ee.String('d').cat(i.int().format()));
+        })
+    );
+
+    // ── C: T2 = argmin(一阶导) in [T1+offset_min, T1+offset_max] ──
+    var t2Coll = ee.ImageCollection.fromImages(
+        ee.List.sequence(0,Nd.subtract(1)).map(function(i){
+            i = ee.Number(i);
+            var d   = ee.String('d').cat(i.int().format());
+            var doy = diffDoyStack.select(d);
+            var ndv = ndviAtDiff.select(d);
+            var inT2 = doy.gte(T1_raw.add(T2_OFFSET_MIN))
+                          .and(doy.lte(T1_raw.add(T2_OFFSET_MAX)))
+                          .and(doy.gte(T2_MIN))
+                          .and(doy.lte(T2_MAX));
+            var hiNDV = ndv.gte(wavePeak.multiply(0.70));
+            return doy.rename('doy')
+                .addBands(diffStack.select(d).multiply(-1).rename('q'))
+                .updateMask(inT2.and(hiNDV).and(mask));
+        })
+    );
+    var T2_raw = t2Coll.qualityMosaic('q').select('doy').rename('T2_DOY');
+
+    // 有效性验证 + 回退
+    var T1ok  = T1_raw.gte(T1_MIN).and(T1_raw.lte(T1_MAX));
+    var T2ok  = T2_raw.gte(T2_MIN).and(T2_raw.lte(T2_MAX));
+    var ordOk = T1_raw.add(T2_OFFSET_MIN).lt(T2_raw);
+    var allOk = T1ok.and(T2ok).and(ordOk);
+
+    var T1 = T1_raw.where(allOk.not(), T1_DEF).rename('T1_DOY').float().updateMask(mask);
+    var T2 = T2_raw.where(allOk.not(), T2_DEF).rename('T2_DOY').float().updateMask(mask);
+
+    return {T1:T1, T2:T2, wavePeak:wavePeak};
+}
+
+// ────────────────────────────────────────────────────────────────────────
+// §6  CTI 特征计算
+// ────────────────────────────────────────────────────────────────────────
+function computeCTI(smoothColl, T1, T2, wavePeak, doyList, mask) {
+    var L = smoothColl.toList(smoothColl.size());
+    var N = smoothColl.size();
+
+    function ndviAt(targetDoyImg) {
+        return ee.ImageCollection.fromImages(
+            ee.List.sequence(0,N.subtract(1)).map(function(i){
+                i = ee.Number(i);
+                var img = ee.Image(L.get(i)).select('NDVI').float();
+                var doy = ee.Image.constant(ee.Number(doyList.get(i))).float();
+                return img.rename('v')
+                    .addBands(doy.subtract(targetDoyImg).abs().multiply(-1).rename('q'))
+                    .updateMask(mask);
+            })
+        ).qualityMosaic('q').select('v');
+    }
+
+    function windowMean(winMin, winMax) {
+        var imgs = ee.List.sequence(0, N.subtract(1)).map(function(i){
+            i = ee.Number(i);
+            var doy = ee.Number(doyList.get(i));
+            var img = ee.Image(L.get(i)).select('NDVI').float();
+            return img.updateMask(
+                mask.and(ee.Image.constant(doy.gte(winMin).and(doy.lte(winMax))))
+            );
+        });
+        return ee.ImageCollection.fromImages(imgs).mean().updateMask(mask);
+    }
+
+    function windowStdDev(winMin, winMax) {
+        var imgs = ee.List.sequence(0, N.subtract(1)).map(function(i){
+            i = ee.Number(i);
+            var doy = ee.Number(doyList.get(i));
+            var img = ee.Image(L.get(i)).select('NDVI').float();
+            return img.updateMask(
+                mask.and(ee.Image.constant(doy.gte(winMin).and(doy.lte(winMax))))
+            );
+        });
+        return ee.ImageCollection.fromImages(imgs)
+            .reduce(ee.Reducer.stdDev()).updateMask(mask);
+    }
+
+    function windowSum(winMin, winMax) {
+        var imgs = ee.List.sequence(0, N.subtract(1)).map(function(i){
+            i = ee.Number(i);
+            var doy = ee.Number(doyList.get(i));
+            var img = ee.Image(L.get(i)).select('NDVI').float();
+            return img.updateMask(
+                mask.and(ee.Image.constant(doy.gte(winMin).and(doy.lte(winMax))))
+            );
+        });
+        return ee.ImageCollection.fromImages(imgs).sum().updateMask(mask);
+    }
+
+    // ── 主要时间点NDVI ──
+    var ndviT1  = ndviAt(T1).rename('CTI_NDVI_T1');
+    var ndviT2  = ndviAt(T2).rename('CTI_NDVI_T2');
+    var Tmid    = T1.add(T2).multiply(0.5);
+    var ndviMid = ndviAt(Tmid).rename('CTI_NDVI_mid');
+
+    // ── 原有 CTI 特征 ──
+    var ctiAmp   = ndviT2.subtract(ndviT1).rename('CTI_amp');
+    var ctiRatio = ndviT2.divide(ndviT1.max(0.01)).rename('CTI_ratio');
+    var ctiNorm  = ctiAmp.divide(wavePeak.max(0.01)).rename('CTI_norm');
+    var ctiDur   = T2.subtract(T1).max(1).rename('CTI_dur');
+    var halfDur  = Tmid.subtract(T1).max(1);
+    var slope1   = ndviMid.subtract(ndviT1).divide(halfDur).rename('CTI_slope1');
+    var slope2   = ndviT2.subtract(ndviMid).divide(halfDur).rename('CTI_slope2');
+    var Trise    = T1.subtract(15);
+    var ndviR    = ndviAt(Trise);
+    var rSlope   = ndviT1.subtract(ndviR).divide(ee.Image.constant(15)).rename('CTI_rise_slope');
+    var Tfall    = T2.add(15);
+    var ndviFall = ndviAt(Tfall);
+    var fSlope   = ndviFall.subtract(ndviT2).divide(ee.Image.constant(15)).rename('CTI_fall_slope');
+    var peakBand = wavePeak.rename('CTI_peak');
+    var t1Band   = T1.rename('CTI_T1');
+    var t2Band   = T2.rename('CTI_T2');
+
+    var peakDoyBand = T1.rename('CTI_peak_doy');
+
+    // 固定时间窗均值特征
+    var fwA = windowMean(FW_A_MIN, FW_A_MAX).rename('CTI_FW_A');
+    var fwB = windowMean(FW_B_MIN, FW_B_MAX).rename('CTI_FW_B');
+    var fwC = windowMean(FW_C_MIN, FW_C_MAX).rename('CTI_FW_C');
+    var fwD = windowMean(FW_D_MIN, FW_D_MAX).rename('CTI_FW_D');
+
+    var fwAB    = ee.Image(fwB).subtract(fwA).rename('CTI_FW_AB');
+    var fwBC    = ee.Image(fwC).subtract(fwB).rename('CTI_FW_BC');
+    var fwAC    = ee.Image(fwC).subtract(fwA).rename('CTI_FW_AC');
+    var fwRatio = ee.Image(fwB).divide(ee.Image(fwA).max(0.01)).rename('CTI_FW_ratio_AB');
+    var fwAPeak = ee.Image(fwA).divide(wavePeak.max(0.01)).rename('CTI_FW_A_pct');
+    var fwDA    = ee.Image(fwA).subtract(fwD).rename('CTI_FW_DA');
+
+    var platMean = windowMean(PLAT_CV_MIN, PLAT_CV_MAX);
+    var platStd  = windowStdDev(PLAT_CV_MIN, PLAT_CV_MAX);
+    var platCV   = platStd.divide(platMean.max(0.01)).rename('CTI_plateau_cv');
+
+    var aucEarly = windowSum(WAVE_MIN, 195).rename('CTI_AUC_early');
+    var aucLate  = windowSum(196, WAVE_MAX).rename('CTI_AUC_late');
+    var aucRatio = ee.Image(aucEarly).divide(ee.Image(aucLate).max(0.01)).rename('CTI_AUC_ratio');
+
+    var validPeak = wavePeak.gte(PEAK_NDVI_MIN);
+
+    return ee.Image.cat([
+        t1Band, t2Band,
+        ndviT1, ndviT2, ndviMid,
+        ctiAmp, ctiRatio, ctiNorm, ctiDur,
+        slope1, slope2, rSlope, fSlope,
+        peakBand,
+        peakDoyBand,
+        fwA, fwB, fwC, fwD,
+        fwAB, fwBC, fwAC,
+        fwRatio, fwAPeak, fwDA,
+        platCV,
+        aucEarly, aucLate, aucRatio
+    ]).float()
+      .updateMask(mask)
+      .updateMask(validPeak)
+      .clip(studyArea);
+}
+
+// ════════════════════════════════════════════════════════════════════════
+// §6-B  通用插值+平滑 / EVI·NDRE 打顶特征 / Assets 中间数据缓存  (v2.2 新增)
+// ════════════════════════════════════════════════════════════════════════
+
+// 确定性 DOY 列表: 只依赖年份与合成参数, 不需加载任何影像。
+// 用于从 Assets 重新导入平滑序列时重建每张影像的 DOY/时间属性。
+function buildDoyList(yr) {
+    var startEE = ee.Date(yr + '-04-01');
+    var endEE   = ee.Date(yr + '-10-31');
+    var n = endEE.difference(startEE, 'day').divide(COMP_PERIOD).ceil();
+    return ee.List.sequence(0, n.subtract(1)).map(function(pi){
+        pi = ee.Number(pi);
+        var md = startEE.advance(pi.multiply(COMP_PERIOD).add(COMP_PERIOD/2), 'day');
+        return md.getRelative('day','year');
+    });
+}
+
+// 通用 "插值 + SG 平滑": 把 §9-Step2 的 NDVI 逻辑参数化到任意波段 (NDVI/EVI/NDRE)。
+// 返回单波段 (= band) 的平滑 ImageCollection。
+function interpolateAndSmooth(rawComps, band, hw) {
+    var rawList = rawComps.toList(rawComps.size());
+    var N  = rawComps.size();
+    var sr = 4;
+    var filled = ee.ImageCollection.fromImages(
+        ee.List.sequence(0, N.subtract(1)).map(function(idx){
+            idx = ee.Number(idx);
+            var cur  = ee.Image(rawList.get(idx)).select(band).float();
+            var dCur = ee.Number(ee.Image(rawList.get(idx)).get('DOY'));
+            var bef = ee.List.sequence(idx.subtract(sr).max(0), idx.subtract(1).max(0))
+                .map(function(bi){
+                    var bImg = ee.Image(rawList.get(bi));
+                    return bImg.select(band).float()
+                        .addBands(ee.Image.constant(ee.Number(bImg.get('DOY'))).float().rename('bDOY'))
+                        .addBands(ee.Image.constant(ee.Number(bi)).float().rename('bI'));
+                });
+            var befBest = ee.ImageCollection.fromImages(bef)
+                .map(function(i){return i.addBands(i.select('bI').rename('q'));})
+                .qualityMosaic('q');
+            var aft = ee.List.sequence(idx.add(1).min(N.subtract(1)), idx.add(sr).min(N.subtract(1)))
+                .map(function(ai){
+                    var aImg = ee.Image(rawList.get(ai));
+                    return aImg.select(band).float()
+                        .addBands(ee.Image.constant(ee.Number(aImg.get('DOY'))).float().rename('aDOY'))
+                        .addBands(ee.Image.constant(ee.Number(ai)).float().rename('aI'));
+                });
+            var aftBest = ee.ImageCollection.fromImages(aft)
+                .map(function(i){return i.addBands(i.select('aI').multiply(-1).rename('q'));})
+                .qualityMosaic('q');
+            var bSI = befBest.select(band), bDOY = befBest.select('bDOY');
+            var aSI = aftBest.select(band), aDOY = aftBest.select('aDOY');
+            var haB = bSI.mask().reduce(ee.Reducer.min());
+            var haA = aSI.mask().reduce(ee.Reducer.min());
+            var haBoth = haB.and(haA);
+            var w = ee.Image.constant(dCur).subtract(bDOY)
+                .divide(aDOY.subtract(bDOY).max(1)).clamp(0,1);
+            var interp = bSI.add(aSI.subtract(bSI).multiply(w)).float();
+            var f = cur.unmask(interp.updateMask(haBoth))
+                       .unmask(bSI.updateMask(haB))
+                       .unmask(aSI.updateMask(haA))
+                       .float().rename(band);
+            return f.copyProperties(ee.Image(rawList.get(idx)),['system:time_start','DOY','pid']);
+        })
+    );
+    var pct = rawComps.select(band).reduce(ee.Reducer.percentile([5,95]));
+    var fl  = pct.select(band+'_p5');
+    var cl  = pct.select(band+'_p95');
+    var clamped = filled.map(function(img){
+        return img.select(band).max(fl).min(cl).float().rename(band)
+            .copyProperties(img,['system:time_start','DOY','pid']);
+    });
+    return smoothSG(clamped, band, hw);
+}
+
+// 把平滑后的单波段时序打包成一张多波段影像, 波段命名 b0..b(N-1) (按时间顺序)。
+function packCollection(coll, band) {
+    var N = coll.size();
+    var L = coll.toList(N);
+    return ee.ImageCollection.fromImages(
+        ee.List.sequence(0, N.subtract(1)).map(function(i){
+            i = ee.Number(i);
+            return ee.Image(L.get(i)).select([band]).rename(ee.String('b').cat(i.format('%d')));
+        })
+    ).toBands().regexpRename('^[0-9]+_', '');   // 去掉 toBands 自动加的 "idx_" 前缀
+}
+
+// 从 Assets 读回多波段影像, 还原为单波段 (= outBand) 的 ImageCollection。
+// 按位置精确选择波段 b{i} 并配对确定性 DOY, 与存储顺序无关, 稳健。
+function loadSmoothFromAsset(assetId, outBand, yr) {
+    var img = ee.Image(assetId);
+    var doyList = buildDoyList(yr);
+    var N = doyList.size();
+    return ee.ImageCollection.fromImages(
+        ee.List.sequence(0, N.subtract(1)).map(function(i){
+            i = ee.Number(i);
+            var nm  = ee.String('b').cat(i.format('%d'));
+            var doy = ee.Number(doyList.get(i));
+            return img.select([nm]).rename(outBand)
+                .set('DOY', doy)
+                .set('pid', i)
+                .set('system:time_start',
+                     ee.Date.fromYMD(yr,1,1).advance(doy,'day').millis());
+        })
+    );
+}
+
+// 为任意指数计算 7 个打顶特征 (与 NDVI 的 CTI 7 特征一一对应)。
+// 在 NDVI 推出的 T1/T2 上取值, prefix ∈ {'EVI','NDRE'}。
+function computeToppingFeatures(smoothColl, band, T1, T2, doyList, mask, prefix) {
+    var L = smoothColl.toList(smoothColl.size());
+    var N = smoothColl.size();
+
+    function valueAt(targetDoyImg) {
+        return ee.ImageCollection.fromImages(
+            ee.List.sequence(0, N.subtract(1)).map(function(i){
+                i = ee.Number(i);
+                var imgv = ee.Image(L.get(i)).select(band).float();
+                var doy  = ee.Image.constant(ee.Number(doyList.get(i))).float();
+                return imgv.rename('v')
+                    .addBands(doy.subtract(targetDoyImg).abs().multiply(-1).rename('q'))
+                    .updateMask(mask);
+            })
+        ).qualityMosaic('q').select('v');
+    }
+    function windowReduce(winMin, winMax, reducer) {
+        var imgs = ee.List.sequence(0, N.subtract(1)).map(function(i){
+            i = ee.Number(i);
+            var doy = ee.Number(doyList.get(i));
+            var imgv = ee.Image(L.get(i)).select(band).float();
+            return imgv.updateMask(
+                mask.and(ee.Image.constant(doy.gte(winMin).and(doy.lte(winMax)))));
+        });
+        return ee.ImageCollection.fromImages(imgs).reduce(reducer).updateMask(mask);
+    }
+
+    var peak = windowReduce(WAVE_MIN, WAVE_MAX, ee.Reducer.max());  // 本指数季节峰值
+    var vT1  = valueAt(T1);
+    var vT2  = valueAt(T2);
+    var Tmid = T1.add(T2).multiply(0.5);
+    var vMid = valueAt(Tmid);
+
+    var amp     = vT2.subtract(vT1).rename(prefix+'_amp');
+    var norm    = amp.divide(peak.max(0.01)).rename(prefix+'_norm');
+    var halfDur = Tmid.subtract(T1).max(1);
+    var slope2  = vT2.subtract(vMid).divide(halfDur).rename(prefix+'_slope2');
+    var vFall     = valueAt(T2.add(15));
+    var fallSlope = vFall.subtract(vT2).divide(ee.Image.constant(15)).rename(prefix+'_fall_slope');
+
+    var fwA     = windowReduce(FW_A_MIN, FW_A_MAX, ee.Reducer.mean());
+    var fwB     = windowReduce(FW_B_MIN, FW_B_MAX, ee.Reducer.mean());
+    var fwAB    = fwB.subtract(fwA).rename(prefix+'_FW_AB');
+    var fwRatio = fwB.divide(fwA.max(0.01)).rename(prefix+'_FW_ratio_AB');
+
+    var platMean = windowReduce(PLAT_CV_MIN, PLAT_CV_MAX, ee.Reducer.mean());
+    var platStd  = windowReduce(PLAT_CV_MIN, PLAT_CV_MAX, ee.Reducer.stdDev());
+    var platCV   = platStd.divide(platMean.max(0.01)).rename(prefix+'_plateau_cv');
+
+    return ee.Image.cat([amp, norm, slope2, fallSlope, fwAB, fwRatio, platCV])
+        .float().updateMask(mask);
+}
+
+// ── Assets 缓存: 资产命名 / 导出 / 读回 ──────────────────────────────────
+function assetIdFor(band, yr) {
+    return ASSET_ROOT + currentRegion + '_smooth' + band + '_' + yr;
+}
+
+function exportSmoothBand(band, coll, yr) {
+    var packed = packCollection(coll, band).float().clip(studyArea);
+    var aid = assetIdFor(band, yr);
+    Export.image.toAsset({
+        image: packed,
+        description: currentRegion + '_smooth' + band + '_' + yr,
+        assetId: aid,
+        region: studyArea, scale: OUT_SCALE, maxPixels: 1e13,
+        pyramidingPolicy: {'.default':'mean'}
+    });
+    return aid;
+}
+
+// 导出当前已平滑的序列 (NDVI 必导; EVI/NDRE 视复选框)。每个指数一个独立任务。
+function doSaveSmooth(statusFn) {
+    if (!G.smoothComposites) { statusFn('ERROR: 先运行 Step2 (或先 Load)!'); return; }
+    var yr = parseInt(yearSel.getValue());
+    var done = ['NDVI'];
+    exportSmoothBand('NDVI', G.smoothComposites, yr);
+    if (useEVI()) {
+        if (G.smoothEVI) { exportSmoothBand('EVI', G.smoothEVI, yr); done.push('EVI'); }
+        else statusFn('警告: 勾选了 EVI 但未平滑 EVI, 跳过其导出。');
+    }
+    if (useNDRE()) {
+        if (G.smoothNDRE) { exportSmoothBand('NDRE', G.smoothNDRE, yr); done.push('NDRE'); }
+        else statusFn('警告: 勾选了 NDRE 但未平滑 NDRE, 跳过其导出。');
+    }
+    statusFn('已提交导出任务 ['+done.join('+')+'] → 去 Tasks 标签运行。完成后下次可直接 Load。');
+}
+
+// 读回并校验单个资产是否存在 (通过 evaluate bandNames)。
+function loadVerify(band, yr, onDone) {
+    var coll = loadSmoothFromAsset(assetIdFor(band, yr), band, yr);
+    coll.first().bandNames().evaluate(function(b, e){
+        if (e || !b) { onDone(null, e || 'missing'); return; }
+        onDone(coll, null);
+    });
+}
+
+function finishLoad(yr, statusFn) {
+    statusFn('已载入: NDVI' + (G.smoothEVI?'+EVI':'') + (G.smoothNDRE?'+NDRE':'') +
+             ' ('+yr+'). 直接进入 Step 3。');
+    gStatus.setValue('平滑序列已从 Assets 载入. 跳过 Step1/2 → 点 Step3 → Step4 → A1。');
+    Map.addLayer(G.smoothComposites.select('NDVI').mean().clip(studyArea),
+        {min:0.1,max:0.8,palette:['white','lightgreen','darkgreen']}, 'Loaded NDVI mean', false);
+}
+
+// 从 Assets 载入平滑序列, 跳过最耗时的 Step1/Step2。
+function doLoadSmooth(statusFn) {
+    var yr = parseInt(yearSel.getValue());
+    statusFn('载入 NDVI 资产 ...');
+    loadVerify('NDVI', yr, function(ndviColl, err){
+        if (err) {
+            statusFn('ERROR: 找不到 NDVI 资产 ('+assetIdFor('NDVI',yr)+'). 请先导出。');
+            return;
+        }
+        G.smoothComposites = ndviColl;
+        G.doyList = buildDoyList(yr);
+        G.yr = yr;
+        G.smoothEVI = null; G.smoothNDRE = null;
+        var loadNDRE = function(){
+            if (useNDRE()) {
+                statusFn('载入 NDRE 资产 ...');
+                loadVerify('NDRE', yr, function(c, e2){
+                    if (e2) statusFn('NDRE 资产缺失 — 将跳过 NDRE 特征。');
+                    else    G.smoothNDRE = c;
+                    finishLoad(yr, statusFn);
+                });
+            } else { finishLoad(yr, statusFn); }
+        };
+        if (useEVI()) {
+            statusFn('载入 EVI 资产 ...');
+            loadVerify('EVI', yr, function(c, e1){
+                if (e1) statusFn('EVI 资产缺失 — 将跳过 EVI 特征。');
+                else    G.smoothEVI = c;
+                loadNDRE();
+            });
+        } else { loadNDRE(); }
+    });
+}
+
+// ────────────────────────────────────────────────────────────────────────
+// §7  分类
+// ────────────────────────────────────────────────────────────────────────
+
+// ★ [FIX-5] 方法A 仅使用 7 个最相关核心打顶特征
+//   全部围绕"打顶后 NDVI 下降"这一物理过程：
+//   - CTI_amp           : T2-T1 NDVI差，打顶量本身（最直接）
+//   - CTI_norm          : amp归一化，去除峰值影响
+//   - CTI_slope2        : 平台后半段斜率（打顶段斜率）
+//   - CTI_fall_slope    : T2 后下降速率
+//   - CTI_FW_AB         : 固定窗口 B-A（打顶后-峰值期）
+//   - CTI_FW_ratio_AB   : 固定窗口比值
+//   - CTI_plateau_cv    : 平台稳定性（棉花打顶后更平稳）
+//
+// [NEW-2] v2.2: 同样的 7 个打顶特征，分别在 NDVI / EVI / NDRE 上各算一套。
+//   随机森林最多可使用 7×3 = 21 个特征（EVI/NDRE 由复选框控制是否参与）。
+//   EVI_*/NDRE_* 由 computeToppingFeatures() 在 NDVI 推断出的同一 T1/T2 上计算
+//   （打顶是单次农事事件，三种指数共享同一时间窗口，物理上自洽）。
+var NDVI_TOP = [
+    'CTI_amp',
+    'CTI_norm',
+    'CTI_slope2',
+    'CTI_fall_slope',
+    'CTI_FW_AB',
+    'CTI_FW_ratio_AB',
+    'CTI_plateau_cv'
+];
+var EVI_TOP = [
+    'EVI_amp',
+    'EVI_norm',
+    'EVI_slope2',
+    'EVI_fall_slope',
+    'EVI_FW_AB',
+    'EVI_FW_ratio_AB',
+    'EVI_plateau_cv'
+];
+var NDRE_TOP = [
+    'NDRE_amp',
+    'NDRE_norm',
+    'NDRE_slope2',
+    'NDRE_fall_slope',
+    'NDRE_FW_AB',
+    'NDRE_FW_ratio_AB',
+    'NDRE_plateau_cv'
+];
+// 兼容旧引用：默认核心特征集 = NDVI 的 7 个
+var CTI_BANDS = NDVI_TOP;
+
+// ── Otsu 全局阈值 ──
+function otsuThresh(img, band, mask) {
+    var masked = img.updateMask(mask);
+    var hist = masked.reduceRegion({
+        reducer: ee.Reducer.histogram({maxBuckets:128, minBucketWidth:0.003}),
+        geometry: studyArea, scale:ANA_SCALE,
+        maxPixels:1e13, bestEffort:true, tileScale:TILE_SCALE
+    });
+    var h = ee.Dictionary(hist.get(band));
+    var cnts  = ee.Array(h.get('histogram'));
+    var means = ee.Array(h.get('bucketMeans'));
+    var total = cnts.reduce(ee.Reducer.sum(),[0]).get([0]);
+    var sum   = cnts.multiply(means).reduce(ee.Reducer.sum(),[0]).get([0]);
+    var size  = cnts.length().get([0]);
+    var res = ee.List.sequence(0,ee.Number(size).subtract(1)).iterate(function(i,acc){
+        acc = ee.Dictionary(acc); i = ee.Number(i);
+        var wB = acc.getNumber('wB').add(cnts.get([i]));
+        var sB = acc.getNumber('sB').add(ee.Number(cnts.get([i])).multiply(means.get([i])));
+        var wF = ee.Number(total).subtract(wB);
+        var mB = ee.Number(ee.Algorithms.If(wB.gt(0), sB.divide(wB), 0));
+        var mF = ee.Number(ee.Algorithms.If(wF.gt(0), ee.Number(sum).subtract(sB).divide(wF.max(1)), 0));
+        var vb = wB.multiply(wF).multiply(mB.subtract(mF).pow(2));
+        var mx = acc.getNumber('mx');
+        var bt = acc.getNumber('bt');
+        return ee.Dictionary({
+            wB:wB, sB:sB,
+            mx: ee.Number(ee.Algorithms.If(vb.gt(mx), vb, mx)),
+            bt: ee.Number(ee.Algorithms.If(vb.gt(mx), means.get([i]), bt))
+        });
+    }, ee.Dictionary({wB:0,sB:0,mx:0,bt:ee.Number(sum).divide(ee.Number(total).max(1))}));
+    return ee.Dictionary(res).getNumber('bt');
+}
+
+// ── RF 分类 (可使用 NDVI / EVI / NDRE 的打顶特征, 最多 21 个) ──
+function trainAndClassify(ctiImg, trainSamples, bands) {
+    bands = bands || CTI_BANDS;
+    var sampled = ctiImg.select(bands).unmask(0).sampleRegions({
+        collection: trainSamples, properties:['class'],
+        scale: OUT_SCALE, tileScale: TILE_SCALE, geometries: false
+    });
+    var rf = ee.Classifier.smileRandomForest({
+        numberOfTrees: 200, minLeafPopulation: 3, bagFraction: 0.632, seed: 42
+    }).train({features: sampled, classProperty:'class', inputProperties: bands});
+    var classified = ctiImg.select(bands).classify(rf).rename('cotton');
+    return {rf: rf, classified: classified, trainData: sampled};
+}
+
+// ════════════════════════════════════════════════════════════════════════
+// §7-B  Otsu + Sauvola 局部自适应阈值分类 (★ [FIX-7] 修正)
+// ════════════════════════════════════════════════════════════════════════
+//
+// 原理：Sauvola 经典公式 T = m·(1 + k·(s/R - 1)) 假设前景值 > 阈值。
+// 但 CTI_amp 的棉花值 < 0（小值）、非棉花 ≈ 0 或正（大值）。
+// 解决方法：对 CTI_amp 取负后做分类 → 棉花变为正大值，与 Sauvola 假设一致。
+//   令 X = -CTI_amp, 则:
+//     • 棉花: X > 0 (大)
+//     • 非棉: X ≈ 0 或 < 0 (小)
+//     • Otsu(X) 阈值是 -Otsu(原 CTI_amp)
+//     • 棉花判定: X > T_local
+//
+var SAUVOLA_WINDOW = 200;
+var SAUVOLA_K     = 0.9;
+
+function applySauvolaOnCTIamp(ctiImg, globalOtsu_origAmp, mask) {
+    // 取负，让棉花变成大值 (经典 Sauvola 假设)
+    var X = ctiImg.select('CTI_amp').multiply(-1).updateMask(mask);
+    var globalOtsu_X = ee.Number(globalOtsu_origAmp).multiply(-1);
+
+    var kernelR = Math.min(Math.ceil(SAUVOLA_WINDOW / OUT_SCALE), 15);
+    var localMean = X.reduceNeighborhood({
+        reducer: ee.Reducer.mean(),
+        kernel: ee.Kernel.square(kernelR, 'pixels'),
+        skipMasked: true
+    }).rename('localMean');
+    var localStd = X.reduceNeighborhood({
+        reducer: ee.Reducer.stdDev(),
+        kernel: ee.Kernel.square(kernelR, 'pixels'),
+        skipMasked: true
+    }).rename('localStd');
+    var globalStdDict = X.reduceRegion({
+        reducer: ee.Reducer.stdDev(),
+        geometry: studyArea, scale: ANA_SCALE,
+        maxPixels: 1e13, bestEffort: true, tileScale: TILE_SCALE
+    });
+    var R = ee.Number(globalStdDict.values().get(0)).max(0.001);
+    // T = m·(1 + k·(s/R - 1))
+    var localThresh = localMean.multiply(
+        ee.Image.constant(1).add(
+            ee.Image.constant(SAUVOLA_K).multiply(localStd.divide(R).subtract(1))
+        )
+    );
+    // 安全约束：局部阈值不应高于全局 Otsu 太多 (防止漏检)
+    // 但允许局部阈值 < 全局，以纳入弱信号
+    // 上限取全局 Otsu 的 1.5 倍 (防止异常高值噪点)
+    var upperBound = ee.Image.constant(globalOtsu_X).multiply(1.5);
+    var finalThresh = localThresh
+        .where(localThresh.gt(upperBound), upperBound)
+        // 若局部阈值过低 (< 0)，取 0，避免把所有像元判为棉花
+        .where(localThresh.lt(ee.Image.constant(0)), ee.Image.constant(0))
+        .rename('finalThresh');
+    // 棉花: X > T_local
+    return X.gt(finalThresh).rename('cotton')
+        .updateMask(mask).clip(studyArea);
+}
+
+// ────────────────────────────────────────────────────────────────────────
+// §8  全局状态缓存
+// ────────────────────────────────────────────────────────────────────────
+var G = {
+    yr: null, startEE: null, periodSeq: null, doyList: null,
+    s2Raw: null,
+    rawComposites: null,
+    filledComposites: null,
+    smoothComposites: null,   // NDVI 平滑序列
+    smoothEVI: null,          // [NEW-2] EVI 平滑序列
+    smoothNDRE: null,         // [NEW-2] NDRE 平滑序列
+    activeBands: null,        // [NEW-2] 本次 RF 实际使用的特征列表
+    T1: null, T2: null, wavePeak: null,
+    ctiImg: null,
+    rf: null,
+    rfResult: null,
+    result: null,
+    otsuThr: null,
+    sauvolaResult: null,
+    // 用于 D2/D3 共享采样 [FIX-4]
+    sampleCacheCotton: null,
+    sampleCacheOther:  null
+};
+function clearG() { for (var k in G) G[k] = null; }
+function safeFixed(v,d){ return (v===null||v===undefined||typeof v!=='number'||isNaN(v)) ? 'N/A' : v.toFixed(d); }
+function safePct(v){ return (v===null||v===undefined||typeof v!=='number'||isNaN(v)) ? 'N/A' : (v*100).toFixed(2)+'%'; }
+
+// ────────────────────────────────────────────────────────────────────────
+// §9  逐步计算函数
+// ────────────────────────────────────────────────────────────────────────
+
+// Step 1: 加载S2 + 10日合成
+function step1Load(yr, statusFn) {
+    statusFn('Loading Sentinel-2 ' + yr + '...');
+    var start = yr + '-04-01';
+    var end   = yr + '-10-31';
+    var startEE = ee.Date(start);
+    var endEE   = ee.Date(end);
+    var n = endEE.difference(startEE,'day').divide(COMP_PERIOD).ceil();
+    var seq = ee.List.sequence(0, n.subtract(1));
+    var s2 = ee.ImageCollection('COPERNICUS/S2_SR_HARMONIZED')
+        .filterBounds(studyArea)
+        .filterDate(start, end)
+        .filter(ee.Filter.lt('CLOUDY_PIXEL_PERCENTAGE',70))
+        .map(maskS2).map(calcIndices);
+
+    var compList = seq.map(function(pi) {
+        pi = ee.Number(pi);
+        var ps  = startEE.advance(pi.multiply(COMP_PERIOD),'day');
+        var pe  = ps.advance(COMP_PERIOD,'day');
+        var md  = ps.advance(COMP_PERIOD/2,'day');
+        var doy = md.getRelative('day','year');
+        var imgs = s2.filterDate(ps,pe).select(['NDVI','EVI','NDRE']);
+        var comp = ee.Algorithms.If(imgs.size().gt(0),
+            imgs.median().float(),
+            ee.Image.constant([-999,-999,-999]).float()
+                .rename(['NDVI','EVI','NDRE']).updateMask(ee.Image.constant(0))
+        );
+        return ee.Image(comp).float()
+            .set('system:time_start', md.millis())
+            .set('DOY', doy).set('pid', pi);
+    });
+    var rawComps = ee.ImageCollection.fromImages(compList);
+    G.yr = yr; G.startEE = startEE; G.periodSeq = seq;
+    G.s2Raw = s2; G.rawComposites = rawComps;
+    G.doyList = rawComps.aggregate_array('DOY');
+    rawComps.first().bandNames().evaluate(function(b,e){
+        if (e) { statusFn('ERROR: S2 load failed: '+e); return; }
+        statusFn('Step1 done: Periods loaded');
+    });
+}
+
+// Step 2: 插值 + SG平滑  (v2.2: NDVI 必做, EVI/NDRE 由复选框控制)
+function step2Interpolate(statusFn) {
+    if (!G.rawComposites) { statusFn('ERROR: Run Step1 first!'); return; }
+    if (G.smoothComposites) {  // 已通过"导入 Assets"载入, 不重复计算
+        statusFn('Step2 (cached): 平滑序列已就绪, 可直接进入 Step3');
+        return;
+    }
+    var wantE = useEVI(), wantN = useNDRE();
+    var lab = 'NDVI' + (wantE?'+EVI':'') + (wantN?'+NDRE':'');
+    statusFn('Interpolating + SG smoothing (' + lab + ')...');
+
+    // NDVI —— 始终计算
+    G.smoothComposites = interpolateAndSmooth(G.rawComposites, 'NDVI', SG_HW);
+    // EVI —— 可选
+    G.smoothEVI  = wantE ? interpolateAndSmooth(G.rawComposites, 'EVI',  SG_HW) : null;
+    // NDRE —— 可选
+    G.smoothNDRE = wantN ? interpolateAndSmooth(G.rawComposites, 'NDRE', SG_HW) : null;
+
+    G.smoothComposites.first().bandNames().evaluate(function(b,e){
+        if (e) { statusFn('ERROR: Interpolation failed: '+e); return; }
+        statusFn('Step2 done: ' + lab + ' 插值 + SG 平滑完成');
+    });
+}
+
+// Step 3: T1/T2 检测
+function step3DetectT1T2(statusFn) {
+    if (!G.smoothComposites) { statusFn('ERROR: Run Step2 first!'); return; }
+    statusFn('Detecting plateau T1/T2 (argmax)...');
+    var r = detectPlateauT1T2(G.smoothComposites, 'NDVI', G.doyList, cropMask);
+    G.T1 = r.T1.clip(studyArea);
+    G.T2 = r.T2.clip(studyArea);
+    G.wavePeak = r.wavePeak.clip(studyArea);
+    G.T1.bandNames().evaluate(function(b,e){
+        if (e) { statusFn('ERROR: T1/T2 detection failed: '+e); return; }
+        statusFn('Step3 done: T1/T2 detected');
+        Map.addLayer(G.T1,{min:T1_MIN,max:T1_MAX,palette:['blue','cyan','yellow','red']},'T1_DOY',false);
+        Map.addLayer(G.T2,{min:T2_MIN,max:T2_MAX,palette:['green','yellow','orange','red']},'T2_DOY',false);
+        Map.addLayer(G.wavePeak,{min:0.3,max:0.9,palette:['white','lightgreen','darkgreen']},'NDVI_peak',false);
+    });
+}
+
+// Step 4: CTI 特征 (v2.2: NDVI 全套 + EVI/NDRE 各 7 个打顶特征, 最多 21 维)
+function step4ComputeCTI(statusFn) {
+    if (!G.T1 || !G.smoothComposites) { statusFn('ERROR: Run Step3 first!'); return; }
+    statusFn('Computing CTI v2.2 features (NDVI + EVI/NDRE)...');
+
+    var ndviCTI = computeCTI(G.smoothComposites, G.T1, G.T2, G.wavePeak, G.doyList, cropMask);
+    var parts  = [ndviCTI];
+    var active = NDVI_TOP.slice();   // RF 使用的特征: 先放 NDVI 的 7 个
+
+    if (useEVI() && G.smoothEVI) {
+        parts.push(computeToppingFeatures(
+            G.smoothEVI, 'EVI', G.T1, G.T2, G.doyList, cropMask, 'EVI'));
+        active = active.concat(EVI_TOP);
+    }
+    if (useNDRE() && G.smoothNDRE) {
+        parts.push(computeToppingFeatures(
+            G.smoothNDRE, 'NDRE', G.T1, G.T2, G.doyList, cropMask, 'NDRE'));
+        active = active.concat(NDRE_TOP);
+    }
+
+    G.ctiImg = ee.Image.cat(parts)
+        .updateMask(cropMask)
+        .updateMask(G.wavePeak.gte(PEAK_NDVI_MIN))
+        .clip(studyArea);
+    G.activeBands = active;
+
+    G.ctiImg.bandNames().evaluate(function(b,e){
+        if (e) { statusFn('ERROR: CTI computation failed: '+e); return; }
+        statusFn('Step4 done: '+b.length+' CTI bands ('+active.length+' RF features)');
+        Map.addLayer(G.ctiImg.select('CTI_amp'),
+            {min:-0.2,max:0.1,palette:['FF0000','FFFF00','00FF00']},'CTI_amp(NDVI)',false);
+        if (active.indexOf('EVI_amp') >= 0)
+            Map.addLayer(G.ctiImg.select('EVI_amp'),
+                {min:-0.2,max:0.1,palette:['FF0000','FFFF00','00FF00']},'EVI_amp',false);
+        if (active.indexOf('NDRE_amp') >= 0)
+            Map.addLayer(G.ctiImg.select('NDRE_amp'),
+                {min:-0.15,max:0.1,palette:['FF0000','FFFF00','00FF00']},'NDRE_amp',false);
+        Map.addLayer(G.ctiImg.select('CTI_FW_AB'),
+            {min:-0.15,max:0.15,palette:['FF0000','FFFF00','00FF00']},'CTI_FW_AB',false);
+        Map.addLayer(G.ctiImg.select('CTI_peak_doy'),
+            {min:T1_MIN,max:T1_MAX,palette:['blue','green','yellow','red']},'CTI_peak_doy',false);
+        // ★ 触发新一轮诊断时清除旧采样缓存 [FIX-4]
+        G.sampleCacheCotton = null;
+        G.sampleCacheOther  = null;
+        print('CTI v2.2 bands:', b);
+        print('Method A 使用 ' + active.length + ' 个特征:', active);
+    });
+}
+
+// Step 5b (方法 A): RF
+function step5bClassify(statusFn, resultFn) {
+    if (!G.ctiImg) { statusFn('ERROR: Run Step4 first!'); return; }
+    var bands = G.activeBands || CTI_BANDS;
+    statusFn('Training RF (' + bands.length + ' features)...');
+    var out = trainAndClassify(G.ctiImg, trainFC, bands);
+    var imp = ee.Dictionary(out.rf.explain().get('importance'));
+    imp.evaluate(function(impD, e) {
+        if (e || !impD) { statusFn('ERROR: RF failed: ' + (e || 'null importance')); return; }
+        G.rf = out.rf;
+        var cls = out.classified.eq(1).selfMask()
+            .updateMask(cropMask).clip(studyArea);
+        if (USE_POSTPROC) {
+            var k = ee.Kernel.circle({radius:1,units:'pixels'});
+            cls = cls.unmask(0).focal_max({kernel:k}).focal_min({kernel:k})
+                .updateMask(cropMask).selfMask().rename('cotton');
+        }
+        G.result = cls;
+        var keys = Object.keys(impD).sort(function(a,b){return impD[b]-impD[a];});
+        var txt = 'RF v2.2 done (' + bands.length + ' features). Feature importance:\n';
+        for (var i=0;i<keys.length;i++)
+            txt += '  '+keys[i]+': '+safeFixed(impD[keys[i]],2)+'\n';
+        statusFn('Step5b done');
+        resultFn(txt);
+        Map.addLayer(G.result,{palette:['FF0000']},'CTI Cotton RF',true,0.8);
+    });
+}
+
+// StepB1: Otsu
+function stepB1Otsu(statusFn, resultFn) {
+    if (!G.ctiImg) { statusFn('ERROR: Run Step4 first!'); return; }
+    statusFn('[B] Computing Otsu threshold on CTI_amp...');
+    var thresh = otsuThresh(G.ctiImg, 'CTI_amp', cropMask);
+    thresh.evaluate(function(v, e) {
+        if (e) { statusFn('[B] ERROR: ' + e); return; }
+        G.otsuThr = v;
+        statusFn('[B] Otsu done');
+        resultFn('Otsu(CTI_amp) = ' + safeFixed(v, 4) + '\n  → 棉花: CTI_amp < ' + safeFixed(v, 4));
+    });
+}
+
+// StepB2: Sauvola (★ FIX-7 修正)
+function stepB2Sauvola(statusFn, resultFn) {
+    if (!G.ctiImg)          { statusFn('ERROR: Run Step4 first!');    return; }
+    if (G.otsuThr === null) { statusFn('ERROR: Run B1 (Otsu) first!'); return; }
+    statusFn('[B] Applying Sauvola (sign-corrected) on CTI_amp...');
+    var cls = applySauvolaOnCTIamp(G.ctiImg, G.otsuThr, cropMask);
+    cls = cls.selfMask();
+    if (USE_POSTPROC) {
+        var k = ee.Kernel.circle({radius: 1, units: 'pixels'});
+        cls = cls.unmask(0)
+                 .focal_max({kernel: k}).focal_min({kernel: k})
+                 .updateMask(cropMask).selfMask().rename('cotton');
+    } else {
+        cls = cls.rename('cotton').updateMask(cropMask);
+    }
+    G.sauvolaResult = cls;
+    G.sauvolaResult.bandNames().evaluate(function(b, e) {
+        if (e) { statusFn('[B] ERROR: ' + e); G.sauvolaResult = null; return; }
+        Map.addLayer(G.sauvolaResult,{palette:['FF6600']},'Cotton [B] Sauvola',true,0.8);
+        statusFn('[B] Sauvola done (sign-corrected)');
+        resultFn('Otsu(amp): '+safeFixed(G.otsuThr,4)+'\nSauvola K: '+SAUVOLA_K+
+                 '\nWindow: '+SAUVOLA_WINDOW+'m\nNote: 对 -CTI_amp 应用 Sauvola，棉花=大值');
+    });
+}
+
+// 精度评估 (通用)
+function evalAccuracyFor(classImg, label, statusFn, resultFn) {
+    var pred = classImg.unmask(0).rename('predicted');
+    var td = pred.sampleRegions({
+        collection: testFC, properties:['class'],
+        scale:10, tileScale:16, geometries:false
+    });
+    var cm = td.errorMatrix('class','predicted');
+    var arr = cm.array();
+    var tp = arr.get([1,1]), fp = arr.get([0,1]),
+        fn = arr.get([1,0]), tn = arr.get([0,0]);
+    var prec = ee.Number(tp).divide(ee.Number(tp).add(fp).max(1));
+    var rec  = ee.Number(tp).divide(ee.Number(tp).add(fn).max(1));
+    var f1   = prec.multiply(rec).multiply(2).divide(prec.add(rec).max(1e-6));
+    cm.accuracy().evaluate(function(oa){
+    cm.kappa().evaluate(function(kap){
+    f1.evaluate(function(f1v){
+    prec.evaluate(function(pr){
+    rec.evaluate(function(re){
+    arr.evaluate(function(mat){
+        var txt = '[' + label + '] Accuracy\n' +
+                  'OA    : ' + safePct(oa)    + '\n' +
+                  'Kappa : ' + safeFixed(kap,4)+ '\n' +
+                  'F1    : ' + safePct(f1v)   + '\n' +
+                  'UA    : ' + safePct(pr)    + '\n' +
+                  'PA    : ' + safePct(re);
+        if (mat && mat.length >= 2) {
+            txt += '\nTN=' + mat[0][0] + ' FP=' + mat[0][1] +
+                   ' FN=' + mat[1][0] + ' TP=' + mat[1][1];
+        }
+        statusFn('Accuracy done'); resultFn(txt); print(txt);
+    });});});});});});
+}
+
+// ════════════════════════════════════════════════════════════════════════
+// §10  ★ [FIX-1, FIX-4] 分离度计算 (修正版)
+// ════════════════════════════════════════════════════════════════════════
+//
+// Bhattacharyya 距离 (单变量、高斯近似, Swain & Davis 1978):
+//   B = 1/8 · (μ1-μ2)² · 2/(σ1²+σ2²)  +  1/2 · ln[(σ1²+σ2²) / (2·σ1·σ2)]
+//     = (μ1-μ2)² / [4·(σ1²+σ2²)]  +  1/2 · ln[(σ1²+σ2²) / (2·σ1·σ2)]
+//
+// JM 距离 (Jeffries-Matusita):
+//   JM = 2 · (1 - exp(-B))      ∈ [0, 2]
+//
+// M-statistic (Kaufman & Remer 1994):
+//   M = |μ1 - μ2| / (σ1 + σ2)   (M > 1 表示良好分离)
+//
+// 实现：从 sampleRegions 抓回所有原始像元值 → 客户端计算 (鲁棒、可调试)
+
+function computeStats(arr) {
+    // 单遍扫描计算 mean, variance (sample variance, n-1)
+    var n = 0, sum = 0, sumsq = 0;
+    for (var i = 0; i < arr.length; i++) {
+        var v = arr[i];
+        if (v === null || v === undefined || isNaN(v) || v === -999) continue;
+        n++;
+        sum += v;
+        sumsq += v * v;
+    }
+    if (n < 2) return {n:n, mean:NaN, variance:NaN, std:NaN};
+    var mean = sum / n;
+    var variance = (sumsq - n * mean * mean) / (n - 1);
+    if (variance < 1e-12) variance = 1e-12;
+    return {n:n, mean:mean, variance:variance, std:Math.sqrt(variance)};
+}
+
+function jmAndM(arrA, arrB) {
+    var sA = computeStats(arrA);
+    var sB = computeStats(arrB);
+    if (isNaN(sA.mean) || isNaN(sB.mean)) {
+        return {M:NaN, JM:NaN, B:NaN, muA:NaN, muB:NaN, sdA:NaN, sdB:NaN, nA:sA.n, nB:sB.n};
+    }
+    var dMu = sA.mean - sB.mean;
+    var vSum = sA.variance + sB.variance;          // σ1² + σ2²
+    // Bhattacharyya (校正后)
+    var term1 = (dMu * dMu) / (4.0 * vSum);        // = 1/8 · (μ1-μ2)² · 2/(σ1²+σ2²)
+    var term2 = 0.5 * Math.log(vSum / (2.0 * Math.sqrt(sA.variance * sB.variance)));
+    var B = term1 + term2;
+    if (B < 0) B = 0;  // 数值噪声保护
+    var JM = 2.0 * (1.0 - Math.exp(-B));
+    // M-statistic (注意分母是 σ 之和，不是方差和)
+    var M = Math.abs(dMu) / (sA.std + sB.std);
+    return {
+        M: M, JM: JM, B: B,
+        muA: sA.mean, muB: sB.mean,
+        sdA: sA.std,  sdB: sB.std,
+        nA: sA.n,     nB: sB.n
+    };
+}
+
+// 共享采样 [FIX-4]: 一次抓回所有相关 band 的样本，D2/D3 复用
+function ensureSampleCache(bandsToSample, cb) {
+    if (G.sampleCacheCotton && G.sampleCacheOther) {
+        // 已有缓存，检查覆盖的 band
+        var have = G.sampleCacheCotton._bands || [];
+        var missing = bandsToSample.filter(function(b){return have.indexOf(b)<0;});
+        if (missing.length === 0) { cb(null); return; }
+    }
+    var selImg = G.ctiImg.select(bandsToSample).unmask(-999);
+    var sC = selImg.sampleRegions({
+        collection: cottonFC, properties:['class'],
+        scale: OUT_SCALE, tileScale: TILE_SCALE, geometries: false
+    });
+    var sO = selImg.sampleRegions({
+        collection: otherFC, properties:['class'],
+        scale: OUT_SCALE, tileScale: TILE_SCALE, geometries: false
+    });
+    // 一次性 evaluate 所有 band 的数组
+    var dictC = ee.Dictionary.fromLists(
+        bandsToSample,
+        bandsToSample.map(function(b){ return sC.aggregate_array(b); })
+    );
+    var dictO = ee.Dictionary.fromLists(
+        bandsToSample,
+        bandsToSample.map(function(b){ return sO.aggregate_array(b); })
+    );
+    dictC.evaluate(function(dC, eC){
+        if (eC || !dC) { cb('Cotton sample failed: '+(eC||'null')); return; }
+        dictO.evaluate(function(dO, eO){
+            if (eO || !dO) { cb('Other sample failed: '+(eO||'null')); return; }
+            G.sampleCacheCotton = dC;  G.sampleCacheCotton._bands = bandsToSample.slice();
+            G.sampleCacheOther  = dO;  G.sampleCacheOther._bands  = bandsToSample.slice();
+            cb(null);
+        });
+    });
+}
+
+// ────────────────────────────────────────────────────────────────────────
+// §11  地图点击面板 (与 v2 相同)
+// ────────────────────────────────────────────────────────────────────────
+var clickPanel = ui.Panel({
+    style: {width:'360px', height:'340px', position:'bottom-right',
+            shown:false, backgroundColor:'white', padding:'6px'}
+});
+
+function handleMapClick(coords) {
+    if (!G.smoothComposites) return;
+    clickPanel.style().set('shown', true);
+    clickPanel.clear();
+    clickPanel.add(ui.Label('Loading...', {fontSize:'11px'}));
+    var pt = ee.Geometry.Point([coords.lon, coords.lat]);
+    var tsFC = ee.FeatureCollection(G.smoothComposites.map(function(img){
+        var v = img.reduceRegion({reducer:ee.Reducer.first(), geometry:pt, scale:OUT_SCALE});
+        return ee.Feature(null, {DOY:img.get('DOY'), NDVI:v.get('NDVI')});
+    }));
+    var t1t2Img = (G.T1 && G.T2) ?
+        ee.Image.cat([G.T1, G.T2]) :
+        ee.Image.cat([ee.Image.constant(T1_DEF).rename('T1_DOY'), ee.Image.constant(T2_DEF).rename('T2_DOY')]);
+    var t1t2Dict = t1t2Img.reduceRegion({reducer:ee.Reducer.first(), geometry:pt, scale:OUT_SCALE});
+    var combined = ee.Dictionary({
+        doys: tsFC.aggregate_array('DOY'),
+        vals: tsFC.aggregate_array('NDVI'),
+        t1: t1t2Dict.get('T1_DOY'),
+        t2: t1t2Dict.get('T2_DOY')
+    });
+    combined.evaluate(function(res, err){
+        if (err || !res) {
+            clickPanel.clear();
+            clickPanel.add(ui.Label('Error: '+(err||'no data'), {fontSize:'11px'}));
+            return;
+        }
+        var doys = res.doys, vals = res.vals;
+        var t1 = (res.t1!==null&&res.t1!==undefined) ? res.t1 : T1_DEF;
+        var t2 = (res.t2!==null&&res.t2!==undefined) ? res.t2 : T2_DEF;
+        var ndviMap = {};
+        for (var i=0; i<doys.length; i++)
+            if (vals[i]!==null&&vals[i]!==undefined) ndviMap[doys[i]] = vals[i];
+        var ndviKeys = Object.keys(ndviMap).map(Number).sort(function(a,b){return a-b;});
+        function interpAt(tdoy){
+            for (var j=0; j<ndviKeys.length-1; j++){
+                var d0=ndviKeys[j], d1=ndviKeys[j+1];
+                if (d0<=tdoy&&tdoy<=d1){
+                    var f=(tdoy-d0)/(d1-d0);
+                    return ndviMap[d0]+f*(ndviMap[d1]-ndviMap[d0]);
+                }
+            }
+            return null;
+        }
+        var nt1=interpAt(t1), nt2=interpAt(t2);
+        var doySet=ndviKeys.slice();
+        if (nt1!==null) doySet.push(t1);
+        if (nt2!==null) doySet.push(t2);
+        doySet.sort(function(a,b){return a-b;});
+        doySet=doySet.filter(function(d,idx){return doySet.indexOf(d)===idx;});
+        var combinedRows=[['DOY','NDVI','T1','T2']];
+        for (var di=0; di<doySet.length; di++){
+            var d=doySet[di];
+            var ndv=ndviMap.hasOwnProperty(d)?ndviMap[d]:null;
+            var mk1=(nt1!==null&&d===t1)?nt1:null;
+            var mk2=(nt2!==null&&d===t2)?nt2:null;
+            combinedRows.push([d,ndv,mk1,mk2]);
+        }
+        clickPanel.clear();
+        clickPanel.add(ui.Label(
+            coords.lon.toFixed(4)+', '+coords.lat.toFixed(4)+'   T1='+Math.round(t1)+'  T2='+Math.round(t2),
+            {fontSize:'10px',fontWeight:'bold',margin:'2px'}
+        ));
+        if (combinedRows.length>1){
+            var chart = ui.Chart(combinedRows,'LineChart',{
+                title:'NDVI  ▲T1='+Math.round(t1)+'  ▼T2='+Math.round(t2),
+                hAxis:{title:'DOY'}, vAxis:{title:'NDVI',minValue:0,maxValue:1},
+                series:{
+                    0:{lineWidth:2,color:'#2196F3',pointSize:2},
+                    1:{lineWidth:0,color:'#4CAF50',pointSize:12,pointShape:'triangle'},
+                    2:{lineWidth:0,color:'#F44336',pointSize:12,pointShape:'triangle'}
+                },
+                interpolateNulls:true, legend:{position:'in'}, height:230
+            });
+            clickPanel.add(chart);
+        }
+        if (G.ctiImg){
+            var ctiPt = G.ctiImg.reduceRegion({reducer:ee.Reducer.first(), geometry:pt, scale:OUT_SCALE});
+            ctiPt.evaluate(function(cv,ce){
+                if (!cv||ce) return;
+                var extra = '';
+                if (cv.hasOwnProperty('EVI_amp'))
+                    extra += '\nEVI_amp='+safeFixed(cv['EVI_amp'],3)+'  EVI_FW_AB='+safeFixed(cv['EVI_FW_AB'],3);
+                if (cv.hasOwnProperty('NDRE_amp'))
+                    extra += '\nNDRE_amp='+safeFixed(cv['NDRE_amp'],3)+'  NDRE_FW_AB='+safeFixed(cv['NDRE_FW_AB'],3);
+                clickPanel.add(ui.Label(
+                    'amp='+safeFixed(cv['CTI_amp'],3)+'  FW_AB='+safeFixed(cv['CTI_FW_AB'],3)+
+                    '  peak_doy='+safeFixed(cv['CTI_peak_doy'],0)+
+                    '\nslope2='+safeFixed(cv['CTI_slope2'],4)+'  fall_slope='+safeFixed(cv['CTI_fall_slope'],4)+
+                    '  plat_cv='+safeFixed(cv['CTI_plateau_cv'],3)+extra,
+                    {fontSize:'10px',whiteSpace:'pre'}
+                ));
+            });
+        }
+        clickPanel.add(ui.Button({
+            label:'Close',
+            onClick:function(){clickPanel.style().set('shown',false);},
+            style:{stretch:'horizontal',fontSize:'10px'}
+        }));
+    });
+}
+
+// ════════════════════════════════════════════════════════════════════════
+// §12  UI 面板
+// ════════════════════════════════════════════════════════════════════════
+Map.clear();
+var cfg0 = regionConfig[currentRegion];
+studyArea = ee.Geometry.Rectangle(cfg0.bounds);
+Map.centerObject(studyArea, 8);
+Map.addLayer(ee.Image().paint(studyArea,0,2),{palette:['gray']},'Study Area',true,0.5);
+
+var panel = ui.Panel({style:{width:'370px',padding:'8px',position:'top-left',backgroundColor:'white'}});
+panel.add(ui.Label('棉花打顶指数 CTI v2.2',{fontWeight:'bold',fontSize:'15px',margin:'0 0 4px 0'}));
+panel.add(ui.Label('新增: EVI/NDRE 打顶特征 (RF≤21) | 平滑序列 Assets 缓存',
+    {fontSize:'9px',color:'#555',fontStyle:'italic',margin:'0 0 6px 0'}));
+
+var regionSel = ui.Select({
+    items:['aksu','kashi','changji'], value:'aksu', style:{width:'110px'},
+    onChange:function(v){
+        currentRegion=v; rebuildRegion(); clearG(); Map.clear();
+        Map.centerObject(studyArea,8);
+        Map.addLayer(ee.Image().paint(studyArea,0,2),{palette:['gray']},'Study Area',true,0.5);
+        Map.addLayer(ee.Image().paint(cottonFC,1,4),{palette:['00FF00']},'Ref: Cotton (green)',true,0.9);
+        Map.addLayer(ee.Image().paint(otherFC,1,4),{palette:['FF4444']},'Ref: Non-cotton (red)',false,0.9);
+        gStatus.setValue('Region: '+v);
+        Map.onClick(handleMapClick);
+    }
+});
+var yearSel = ui.Select({
+    items:['2019','2020','2021','2022','2023','2024'],value:'2020',style:{width:'80px'}
+});
+
+var initYr = parseInt(yearSel.getValue());
+if (cottonRef[initYr]) {
+    Map.addLayer(
+        cottonRef[initYr].selfMask(),
+        {palette: ['00FF00'], min:1, max:1},
+        'Ref Cotton ' + initYr + ' (green)', true, 0.7
+    );
+}
+
+panel.add(ui.Panel([
+    ui.Label('Region:',{width:'55px'}), regionSel,
+    ui.Label('Year:',{width:'38px',margin:'2px 0 0 8px'}), yearSel
+], ui.Panel.Layout.flow('horizontal')));
+panel.add(ui.Panel({style:{height:'1px',backgroundColor:'#888',margin:'6px 0'}}));
+
+var gStatus = ui.Label('Ready',{fontSize:'10px',color:'blue',fontWeight:'bold',margin:'2px 0'});
+panel.add(gStatus);
+panel.add(ui.Panel({style:{height:'1px',backgroundColor:'#ddd',margin:'4px 0'}}));
+
+// 共享预处理
+var prepPanel = ui.Panel({style:{border:'2px solid #555555',padding:'5px',margin:'3px 0'}});
+prepPanel.add(ui.Label('▶  共享预处理  (Step 1–4)',{fontSize:'11px',fontWeight:'bold',color:'#333'}));
+var btnP1 = ui.Button({label:'Step 1: Load S2 Data',style:{stretch:'horizontal',margin:'2px 0',fontSize:'10px'}});
+var btnP2 = ui.Button({label:'Step 2: Interpolate + SG Smooth',style:{stretch:'horizontal',margin:'2px 0',fontSize:'10px'}});
+var btnP3 = ui.Button({label:'Step 3: Detect T1/T2 (argmax)',style:{stretch:'horizontal',margin:'2px 0',fontSize:'10px'}});
+var btnP4 = ui.Button({label:'Step 4: Compute CTI Features  ',style:{stretch:'horizontal',margin:'2px 0',fontSize:'10px'}});
+var prepStatus = ui.Label('Ready',{fontSize:'9px',color:'gray',margin:'2px 0'});
+[btnP1,btnP2,btnP3,btnP4,prepStatus].forEach(function(w){prepPanel.add(w);});
+panel.add(prepPanel);
+
+// ── 中间数据缓存 (Assets) + 特征选择  [NEW-4/NEW-5] ──
+var cachePanel = ui.Panel({style:{border:'2px solid #6A1B9A',padding:'5px',margin:'3px 0'}});
+cachePanel.add(ui.Label('▶  中间数据缓存 (Assets) + 特征选择',
+    {fontSize:'11px',fontWeight:'bold',color:'#6A1B9A'}));
+cachePanel.add(ui.Label('勾选指数 → 参与 Step2 平滑 / RF 特征 / 导出导入',
+    {fontSize:'9px',color:'#666',fontStyle:'italic'}));
+cbEVI  = ui.Checkbox({label:'使用 EVI 打顶特征',  value:true,
+    style:{fontSize:'10px',margin:'2px 0'}});
+cbNDRE = ui.Checkbox({label:'使用 NDRE 打顶特征', value:true,
+    style:{fontSize:'10px',margin:'2px 0'}});
+var btnSave = ui.Button({label:'💾 导出平滑序列 → Assets',
+    style:{stretch:'horizontal',margin:'2px 0',fontSize:'10px',backgroundColor:'#E1BEE7'}});
+var btnLoad = ui.Button({label:'📂 从 Assets 导入平滑序列',
+    style:{stretch:'horizontal',margin:'2px 0',fontSize:'10px',backgroundColor:'#D1C4E9'}});
+var cacheStatus = ui.Label('Ready',{fontSize:'9px',color:'#6A1B9A',margin:'2px 0',whiteSpace:'pre'});
+[cbEVI,cbNDRE,btnSave,btnLoad,cacheStatus].forEach(function(w){cachePanel.add(w);});
+panel.add(cachePanel);
+
+// 方法A
+var panelA = ui.Panel({style:{border:'2px solid #1565C0',padding:'5px',margin:'3px 0'}});
+panelA.add(ui.Label('■  方法A: RF (NDVI+EVI+NDRE 打顶特征, 最多 21)',{fontSize:'11px',fontWeight:'bold',color:'#1565C0'}));
+panelA.add(ui.Label('每指数 7 个: amp/norm/slope2/fall_slope/FW_AB/FW_ratio/plat_cv',
+    {fontSize:'9px',color:'#666',fontStyle:'italic'}));
+var btnA1 = ui.Button({label:'A1: RF Train & Classify',style:{stretch:'horizontal',margin:'2px 0',fontSize:'10px',backgroundColor:'#E3F2FD'}});
+var btnA2 = ui.Button({label:'A2: Evaluate Accuracy',style:{stretch:'horizontal',margin:'2px 0',fontSize:'10px',backgroundColor:'#C8E6C9'}});
+var btnA3 = ui.Button({label:'A3: Export Result',style:{stretch:'horizontal',margin:'2px 0',fontSize:'10px',backgroundColor:'#BBDEFB'}});
+var statusA  = ui.Label('Ready',{fontSize:'9px',color:'#1565C0',margin:'2px 0'});
+var resultsA = ui.Label('',{fontSize:'9px',color:'black',margin:'2px 0',whiteSpace:'pre'});
+[btnA1,btnA2,btnA3,statusA,resultsA].forEach(function(w){panelA.add(w);});
+panel.add(panelA);
+
+// 方法B
+var panelB = ui.Panel({style:{border:'2px solid #E65100',padding:'5px',margin:'3px 0'}});
+panelB.add(ui.Label('■  方法B: Otsu + Sauvola (仅 CTI_amp)',{fontSize:'11px',fontWeight:'bold',color:'#E65100'}));
+panelB.add(ui.Label('打顶指数本体: NDVI(T2) − NDVI(T1)',
+    {fontSize:'9px',color:'#666',fontStyle:'italic'}));
+var btnB1 = ui.Button({label:'B1: Otsu Global Threshold',style:{stretch:'horizontal',margin:'2px 0',fontSize:'10px',backgroundColor:'#FFF3E0'}});
+var btnB2 = ui.Button({label:'B2: Sauvola Local Classify',style:{stretch:'horizontal',margin:'2px 0',fontSize:'10px',backgroundColor:'#FFE0B2'}});
+var btnB3 = ui.Button({label:'B3: Evaluate Accuracy',style:{stretch:'horizontal',margin:'2px 0',fontSize:'10px',backgroundColor:'#C8E6C9'}});
+var btnB4 = ui.Button({label:'B4: Export Result',style:{stretch:'horizontal',margin:'2px 0',fontSize:'10px',backgroundColor:'#BBDEFB'}});
+var statusB  = ui.Label('Ready',{fontSize:'9px',color:'#E65100',margin:'2px 0'});
+var resultsB = ui.Label('',{fontSize:'9px',color:'black',margin:'2px 0',whiteSpace:'pre'});
+[btnB1,btnB2,btnB3,btnB4,statusB,resultsB].forEach(function(w){panelB.add(w);});
+panel.add(panelB);
+
+// 诊断
+var diagPanel = ui.Panel({style:{border:'2px solid #558B2F',padding:'5px',margin:'3px 0'}});
+diagPanel.add(ui.Label('▶  Diagnostics (修正版分离度)',{fontSize:'11px',fontWeight:'bold',color:'#558B2F'}));
+var diagBtn1 = ui.Button({label:'D1: T1/T2 Distribution',style:{stretch:'horizontal',margin:'2px 0',fontSize:'10px'}});
+var diagBtn2 = ui.Button({label:'D2: Histograms (Cotton vs Other)',style:{stretch:'horizontal',margin:'2px 0',fontSize:'10px'}});
+var diagBtn3 = ui.Button({label:'D3: Separability JM/M (FIXED)',style:{stretch:'horizontal',margin:'2px 0',fontSize:'10px'}});
+var diagStatus  = ui.Label('Ready',{fontSize:'9px',color:'gray',margin:'2px 0'});
+var diagResults = ui.Label('',{fontSize:'9px',color:'black',margin:'2px 0',whiteSpace:'pre'});
+[diagBtn1,diagBtn2,diagBtn3,diagStatus,diagResults].forEach(function(w){diagPanel.add(w);});
+panel.add(diagPanel);
+
+panel.add(ui.Label('Click map → NDVI time series + T1/T2 + CTI values',
+    {fontSize:'9px',color:'#555',fontStyle:'italic',margin:'4px 0'}));
+
+ui.root.add(panel);
+ui.root.add(clickPanel);
+Map.onClick(handleMapClick);
+
+// ════════════════════════════════════════════════════════════════════════
+// §13  按钮事件
+// ════════════════════════════════════════════════════════════════════════
+
+btnP1.onClick(function(){
+    var yr = parseInt(yearSel.getValue());
+    if (G.yr===yr&&G.rawComposites){ prepStatus.setValue('S2 cached ('+yr+')'); return; }
+    clearG();
+    if (cottonRef[yr]) {
+        Map.layers().forEach(function(lyr){
+            if (lyr.getName().indexOf('Ref Cotton') === 0) Map.layers().remove(lyr);
+        });
+        Map.addLayer(
+            cottonRef[yr].selfMask(),
+            {palette: ['00FF00'], min:1, max:1},
+            'Ref Cotton ' + yr + ' (green)', true, 0.7
+        );
+    }
+    step1Load(yr, function(msg){ prepStatus.setValue(msg); gStatus.setValue('Step1: '+msg); });
+});
+
+btnP2.onClick(function(){
+    if (!G.rawComposites){ prepStatus.setValue('ERROR: Run Step1 first!'); return; }
+    if (G.smoothComposites){ prepStatus.setValue('Smooth cached'); return; }
+    step2Interpolate(function(msg){ prepStatus.setValue(msg); gStatus.setValue('Step2: '+msg); });
+});
+
+btnP3.onClick(function(){
+    if (!G.smoothComposites){ prepStatus.setValue('ERROR: Run Step2 first!'); return; }
+    if (G.T1){ prepStatus.setValue('T1/T2 cached'); return; }
+    step3DetectT1T2(function(msg){ prepStatus.setValue(msg); gStatus.setValue('Step3: '+msg); });
+});
+
+btnP4.onClick(function(){
+    if (!G.T1){ prepStatus.setValue('ERROR: Run Step3 first!'); return; }
+    if (G.ctiImg){ prepStatus.setValue('CTI cached'); return; }
+    step4ComputeCTI(function(msg){ prepStatus.setValue(msg); gStatus.setValue('Step4: '+msg); });
+});
+
+// ── 导出/导入 平滑中间数据 (Assets) ──
+btnSave.onClick(function(){
+    if (!G.smoothComposites){
+        cacheStatus.setValue('ERROR: 先运行 Step1 + Step2 生成平滑序列'); return;
+    }
+    doSaveSmooth(function(msg){ cacheStatus.setValue(msg); gStatus.setValue('Save: '+msg); });
+});
+
+btnLoad.onClick(function(){
+    var yr = parseInt(yearSel.getValue());
+    clearG();                       // 清空旧状态 (仅置空 G, 不影响 UI 复选框)
+    G.yr = yr;
+    doLoadSmooth(function(msg){ cacheStatus.setValue(msg); gStatus.setValue('Load: '+msg); });
+});
+
+btnA1.onClick(function(){
+    if (!G.ctiImg){ statusA.setValue('ERROR: Run Step4 first!'); return; }
+    if (G.result){ statusA.setValue('RF cached → see map'); return; }
+    step5bClassify(
+        function(msg){ statusA.setValue(msg); gStatus.setValue('A1: '+msg); },
+        function(res){ resultsA.setValue(res); }
+    );
+});
+
+btnA2.onClick(function(){
+    var target = G.rfResult || G.result;
+    if (!target){ statusA.setValue('ERROR: Run A1 first!'); return; }
+    var yr = parseInt(yearSel.getValue());
+    if (YEARS_WITH_REF.indexOf(yr)===-1){ statusA.setValue('No reference for '+yr); return; }
+    evalAccuracyFor(target,'RF',
+        function(msg){ statusA.setValue(msg); gStatus.setValue('A2: '+msg); },
+        function(res){ resultsA.setValue(res); }
+    );
+});
+
+btnA3.onClick(function(){
+    var target = G.rfResult || G.result;
+    if (!target){ statusA.setValue('ERROR: Run A1 first!'); return; }
+    var yr = parseInt(yearSel.getValue());
+    Export.image.toAsset({
+        image: target.unmask(0).byte(),
+        description: currentRegion+'_CTI_v21_RF_'+yr,
+        assetId: 'projects/wangyiyao/assets/'+currentRegion+'_CTI_v21_RF_'+yr,
+        region: studyArea, scale: OUT_SCALE, maxPixels:1e13, shardSize:256
+    });
+    statusA.setValue('Export submitted → Tasks tab');
+});
+
+btnB1.onClick(function(){
+    if (!G.ctiImg){ statusB.setValue('ERROR: Run Step4 first!'); return; }
+    if (G.otsuThr!==null){ statusB.setValue('Otsu cached: '+safeFixed(G.otsuThr,4)); return; }
+    stepB1Otsu(
+        function(msg){ statusB.setValue(msg); gStatus.setValue('B1: '+msg); },
+        function(res){ resultsB.setValue(res); }
+    );
+});
+
+btnB2.onClick(function(){
+    if (!G.ctiImg)         { statusB.setValue('ERROR: Run Step4 first!'); return; }
+    if (G.otsuThr===null)  { statusB.setValue('ERROR: Run B1 first!');    return; }
+    if (G.sauvolaResult){
+        Map.addLayer(G.sauvolaResult,{palette:['FF6600']},'Cotton [B] Sauvola',true,0.8);
+        statusB.setValue('Sauvola cached → re-added to map');
+        return;
+    }
+    stepB2Sauvola(
+        function(msg){ statusB.setValue(msg);  gStatus.setValue('B2: '+msg); },
+        function(res){ resultsB.setValue(res); }
+    );
+});
+
+btnB3.onClick(function(){
+    if (!G.sauvolaResult){ statusB.setValue('ERROR: Run B2 first!'); return; }
+    var yr = parseInt(yearSel.getValue());
+    if (YEARS_WITH_REF.indexOf(yr)===-1){ statusB.setValue('No reference for '+yr); return; }
+    evalAccuracyFor(G.sauvolaResult,'Sauvola',
+        function(msg){ statusB.setValue(msg); gStatus.setValue('B3: '+msg); },
+        function(res){ resultsB.setValue(res); }
+    );
+});
+
+btnB4.onClick(function(){
+    if (!G.sauvolaResult){ statusB.setValue('ERROR: Run B2 first!'); return; }
+    var yr = parseInt(yearSel.getValue());
+    Export.image.toAsset({
+        image: G.sauvolaResult.unmask(0).byte(),
+        description: currentRegion+'_CTI_v21_Sauvola_'+yr,
+        assetId: 'projects/wangyiyao/assets/'+currentRegion+'_CTI_v21_Sauvola_'+yr,
+        region: studyArea, scale: OUT_SCALE, maxPixels:1e13, shardSize:256
+    });
+    statusB.setValue('Export submitted → Tasks tab');
+});
+
+// ────────────────────────────────────────────────────────────────────────
+// §14  诊断按钮 (修正后)
+// ────────────────────────────────────────────────────────────────────────
+
+// D1: T1/T2 分布
+diagBtn1.onClick(function(){
+    if (!G.T1||!G.T2){ diagStatus.setValue('ERROR: Run Step3 first!'); return; }
+    diagStatus.setValue('Computing T1/T2 histograms...');
+    var t1Hist = G.T1.updateMask(cropMask).reduceRegion({
+        reducer:ee.Reducer.histogram({maxBuckets:50,minBucketWidth:3}),
+        geometry:studyArea, scale:ANA_SCALE, maxPixels:1e13, bestEffort:true, tileScale:TILE_SCALE
+    });
+    var t2Hist = G.T2.updateMask(cropMask).reduceRegion({
+        reducer:ee.Reducer.histogram({maxBuckets:50,minBucketWidth:3}),
+        geometry:studyArea, scale:ANA_SCALE, maxPixels:1e13, bestEffort:true, tileScale:TILE_SCALE
+    });
+    t1Hist.evaluate(function(h1,e1){
+        if(e1){diagStatus.setValue('ERROR: '+e1); return;}
+        t2Hist.evaluate(function(h2,e2){
+            if(e2){diagStatus.setValue('ERROR: '+e2); return;}
+            var h1d=h1['T1_DOY'], h2d=h2['T2_DOY'];
+            if(h1d){
+                var r1=[['DOY','T1 Count']];
+                for(var i=0;i<h1d.bucketMeans.length;i++) r1.push([h1d.bucketMeans[i],h1d.histogram[i]]);
+                print(ui.Chart(r1,'ColumnChart',{title:'T1 DOY Distribution',
+                    hAxis:{title:'DOY',minValue:T1_MIN,maxValue:T1_MAX},
+                    vAxis:{title:'Count'},colors:['#1E88E5'],height:200}));
+            }
+            if(h2d){
+                var r2=[['DOY','T2 Count']];
+                for(var j=0;j<h2d.bucketMeans.length;j++) r2.push([h2d.bucketMeans[j],h2d.histogram[j]]);
+                print(ui.Chart(r2,'ColumnChart',{title:'T2 DOY Distribution',
+                    hAxis:{title:'DOY',minValue:T2_MIN,maxValue:T2_MAX},
+                    vAxis:{title:'Count'},colors:['#F44336'],height:200}));
+            }
+            diagStatus.setValue('D1 done → see Console');
+        });
+    });
+});
+
+// D2: 直方图 (修正分箱稳健性 [FIX-3])
+diagBtn2.onClick(function(){
+    if (!G.ctiImg){ diagStatus.setValue('ERROR: Run Step4 first!'); return; }
+    diagStatus.setValue('Sampling for histograms...');
+    // D2 与 D3 共享样本，先把所有想看的特征都拿一次
+    var bandsToSample = [
+        'CTI_amp','CTI_FW_AB','CTI_peak_doy',
+        'CTI_norm','CTI_slope2','CTI_fall_slope',
+        'CTI_FW_ratio_AB','CTI_plateau_cv'
+    ];
+    var hasEVI  = G.activeBands && G.activeBands.indexOf('EVI_amp')  >= 0;
+    var hasNDRE = G.activeBands && G.activeBands.indexOf('NDRE_amp') >= 0;
+    if (hasEVI)  bandsToSample = bandsToSample.concat(['EVI_amp','EVI_FW_AB']);
+    if (hasNDRE) bandsToSample = bandsToSample.concat(['NDRE_amp','NDRE_FW_AB']);
+    ensureSampleCache(bandsToSample, function(err){
+        if (err){ diagStatus.setValue('ERROR: '+err); return; }
+        function plotHist(band, title) {
+            var sC_arr = G.sampleCacheCotton[band];
+            var sO_arr = G.sampleCacheOther[band];
+            if (!sC_arr || !sO_arr) return;
+            // 过滤无效
+            var clean = function(v){return v!==null&&v!==undefined&&!isNaN(v)&&v!==-999;};
+            var cArr = sC_arr.filter(clean);
+            var oArr = sO_arr.filter(clean);
+            if (cArr.length < 10 || oArr.length < 10) return;
+            var all = cArr.concat(oArr);
+            var gMin = Math.min.apply(null,all), gMax = Math.max.apply(null,all);
+            // [FIX-3] 健壮的 bin 大小
+            if (!isFinite(gMin) || !isFinite(gMax) || gMax - gMin < 1e-8) return;
+            var nB = 40;
+            var bw = (gMax - gMin) / nB;
+            var hC = [], hO = [];
+            for (var k=0; k<nB; k++){ hC.push(0); hO.push(0); }
+            cArr.forEach(function(v){
+                var idx = Math.floor((v - gMin) / bw);
+                if (idx === nB) idx = nB - 1;     // 处理 v == gMax
+                if (idx >= 0 && idx < nB) hC[idx]++;
+            });
+            oArr.forEach(function(v){
+                var idx = Math.floor((v - gMin) / bw);
+                if (idx === nB) idx = nB - 1;
+                if (idx >= 0 && idx < nB) hO[idx]++;
+            });
+            // 归一化为概率密度（让两类不同样本量也能对比形状）
+            var sumC = cArr.length || 1;
+            var sumO = oArr.length || 1;
+            var rows = [[band,'Cotton (n='+cArr.length+')','Non-cotton (n='+oArr.length+')']];
+            for (var b=0; b<nB; b++)
+                rows.push([gMin + (b+0.5)*bw, hC[b]/sumC, hO[b]/sumO]);
+            var cMean = cArr.reduce(function(a,x){return a+x;},0)/cArr.length;
+            var oMean = oArr.reduce(function(a,x){return a+x;},0)/oArr.length;
+            print(ui.Chart(rows,'ColumnChart',{
+                title: title + '   Cotton μ='+safeFixed(cMean,3)+' vs Others μ='+safeFixed(oMean,3),
+                hAxis:{title:band}, vAxis:{title:'Frequency (normalized)'},
+                colors:['#EF5350','#42A5F5'], legend:{position:'top'},
+                bar:{groupWidth:'100%'}, isStacked:false, height:250
+            }));
+        }
+        plotHist('CTI_amp',     'CTI_amp (打顶指数本体)');
+        plotHist('CTI_FW_AB',   'CTI_FW_AB');
+        plotHist('CTI_peak_doy','CTI_peak_doy');
+        if (hasEVI)  plotHist('EVI_amp',  'EVI_amp (EVI 打顶量)');
+        if (hasNDRE) plotHist('NDRE_amp', 'NDRE_amp (NDRE 打顶量)');
+        diagStatus.setValue('D2 done → see Console');
+    });
+});
+
+// D3: 分离度 (★ 全部修正：JM 公式、共享采样、客户端稳健计算)
+diagBtn3.onClick(function(){
+    if (!G.ctiImg){ diagStatus.setValue('ERROR: Run Step4 first!'); return; }
+    diagStatus.setValue('Computing separability (FIXED JM/M)...');
+    var bandsToSample = [
+        'CTI_amp','CTI_FW_AB','CTI_FW_BC','CTI_FW_ratio_AB',
+        'CTI_peak_doy','CTI_plateau_cv','CTI_AUC_ratio',
+        'CTI_rise_slope','CTI_fall_slope','CTI_norm','CTI_FW_A_pct',
+        'CTI_slope2'
+    ];
+    if (G.activeBands && G.activeBands.indexOf('EVI_amp')  >= 0)
+        bandsToSample = bandsToSample.concat(EVI_TOP);
+    if (G.activeBands && G.activeBands.indexOf('NDRE_amp') >= 0)
+        bandsToSample = bandsToSample.concat(NDRE_TOP);
+    ensureSampleCache(bandsToSample, function(err){
+        if (err){ diagStatus.setValue('ERROR: '+err); return; }
+        var results = [];
+        bandsToSample.forEach(function(band){
+            var arrC = G.sampleCacheCotton[band] || [];
+            var arrO = G.sampleCacheOther[band]  || [];
+            // 过滤 -999
+            var cleanC = arrC.filter(function(v){return v!==null&&v!==undefined&&!isNaN(v)&&v!==-999;});
+            var cleanO = arrO.filter(function(v){return v!==null&&v!==undefined&&!isNaN(v)&&v!==-999;});
+            var stats = jmAndM(cleanC, cleanO);
+            results.push({band:band, M:stats.M, JM:stats.JM, B:stats.B,
+                          muC:stats.muA, muO:stats.muB,
+                          sdC:stats.sdA, sdO:stats.sdB,
+                          nC:stats.nA,   nO:stats.nB});
+        });
+        results.sort(function(a,b){return (b.JM||0)-(a.JM||0);});
+        var txt = '=== Separability (修正版 JM/M, n: cotton/other) ===\n';
+        txt += 'Band                  |   M    |   JM   |  μ(C-O)  | n(C/O)\n';
+        txt += '----------------------+--------+--------+----------+----------\n';
+        var rowsM = [['Band','M-statistic']];
+        var rowsJM = [['Band','JM-distance']];
+        results.forEach(function(r){
+            var pad = (r.band+'                      ').slice(0,22);
+            var mu_diff = (isNaN(r.muC) || isNaN(r.muO)) ? NaN : (r.muC - r.muO);
+            txt += pad+'| '+safeFixed(r.M,4)+' | '+safeFixed(r.JM,4)+
+                   ' | '+safeFixed(mu_diff,4)+' | '+r.nC+'/'+r.nO+'\n';
+            rowsM.push([r.band, isNaN(r.M)?0:r.M]);
+            rowsJM.push([r.band, isNaN(r.JM)?0:r.JM]);
+        });
+        txt += '\nM > 1 → 良好分离 (Kaufman & Remer 1994)\n';
+        txt += 'JM ∈ [0,2], JM > 1.7 → 高度分离 (Swain & Davis 1978)\n';
+        print(txt);
+        print(ui.Chart(rowsM,'BarChart',{
+            title:'M-statistic (Kaufman & Remer 1994)  M = |μ1-μ2| / (σ1+σ2)',
+            hAxis:{title:'M-statistic',minValue:0}, vAxis:{title:''},
+            colors:['#E53935'], legend:{position:'none'}, height:350
+        }));
+        print(ui.Chart(rowsJM,'BarChart',{
+            title:'JM Distance (Swain & Davis 1978)  JM = 2(1-exp(-B)) ∈ [0,2]',
+            hAxis:{title:'JM distance',minValue:0,maxValue:2}, vAxis:{title:''},
+            colors:['#1E88E5'], legend:{position:'none'}, height:350
+        }));
+        diagStatus.setValue('D3 done → see Console');
+        diagResults.setValue(txt);
+    });
+});
+
+print('CTI v2.2 Cotton Mapping ready.');
+print('v2.2 新增:');
+print('  [NEW-1] 每景 S2 同算 NDVI / EVI / NDRE');
+print('  [NEW-2] EVI/NDRE 各 7 个打顶特征 (在 NDVI 推出的同一 T1/T2 上), RF 最多 21 维');
+print('  [NEW-3] computeToppingFeatures(): amp/norm/slope2/fall_slope/FW_AB/FW_ratio/plateau_cv');
+print('  [NEW-4] 复选框控制 EVI/NDRE 是否参与平滑·特征·导入导出');
+print('  [NEW-5] 平滑中间序列可导出到 Assets, 下次直接 Load, 跳过 Step1/2');
+print('沿用 v2.1 修订:');
+print('  [1] JM 公式: B=(μ1-μ2)²/(4·(σ1²+σ2²)) + 0.5·ln((σ1²+σ2²)/(2σ1σ2))');
+print('  [2] M-stat: |μ1-μ2|/(σ1+σ2)');
+print('  [3] 方法B 仅用 CTI_amp + Sauvola sign-corrected');
+print('  [4] D2/D3 共享一次采样, 客户端稳健计算');
